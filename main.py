@@ -221,7 +221,21 @@ async def sync_commands():
 async def publish(i:d.Interaction):
     if not authorized(i) or i.channel_id!=panel:
         return await i.response.send_message("Нужен сотрудник в канале проходок.",ephemeral=True)
-    await i.response.send_message(embed=d.Embed(title="BoxSMP • Бесплатная проходка",description="Выбери Java или Bedrock и заполни анкету. Не указывай личные данные.",color=0xe3aa38),view=Apply(timeout=None))
+    embed = d.Embed(
+        title="📦 Добро пожаловать на BoxSMP!",
+        description=(
+            "Приватное ванильное выживание с авторскими механиками.\n\n"
+            "**Как получить проходку?**\n"
+            "Нажми кнопку, выбери платформу и заполни анкету.\n\n"
+            "**Java Edition** — никнейм из лаунчера (лицензия или offline).\n"
+            "**Bedrock Edition** — Xbox Gamertag из профиля Microsoft, без префикса Floodgate.\n\n"
+            "Проходка бесплатная. Не указывай личные данные."
+        ),
+        color=0xe3aa38,
+        timestamp=d.utils.utcnow(),
+    )
+    embed.set_footer(text="BoxSMP • Система проходок")
+    await i.response.send_message(embed=embed, view=Apply(timeout=None))
 
 @tree.command(name="tickets",description="Опубликовать панель поддержки",guild=guild)
 async def tickets(i:d.Interaction):
@@ -235,7 +249,17 @@ async def tickets(i:d.Interaction):
         if not i.channel or not i.app_permissions.send_messages:
             return await i.edit_original_response(content="Дай боту право отправлять сообщения в этом канале.")
         try:
-            message=await i.channel.send("**BoxSMP • Поддержка**",view=Tickets(timeout=None))
+            embed = d.Embed(
+                title="Поддержка BoxSMP",
+                description=(
+                    "Нажми кнопку ниже, чтобы обратиться к администрации.\n\n"
+                    "Опиши проблему, жалобу, вопрос или предложение. "
+                    "Тикет будет виден только тебе и администрации."
+                ),
+                color=0xe3aa38,
+            )
+            embed.set_footer(text="BoxSMP • Поддержка")
+            message = await i.channel.send(embed=embed, view=Tickets(timeout=None))
         except d.Forbidden:
             return await i.edit_original_response(content="Discord запретил публикацию. Проверь права бота на просмотр канала и отправку сообщений.")
         log.info("/tickets • опубликовано %s",message.id)
