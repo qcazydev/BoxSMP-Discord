@@ -235,10 +235,45 @@ async def sync_commands():
                 return
             await asyncio.sleep(60*(attempt+1))
 
+async def post_panel(i, name, embed, view):
+    started = asyncio.get_running_loop().time()
+    confirmed = False
+    try:
+        await i.response.send_message("Проверяю настройки…", ephemeral=True)
+        confirmed = True
+    except d.HTTPException as exc:
+        log.warning("/%s • первый ответ HTTP %s код %s за %.2f с", name, exc.status, exc.code, asyncio.get_running_loop().time()-started)
+        if exc.code != 10062:
+            raise
+
+    async def fail(reason):
+        log.warning("/%s • %s", name, reason)
+        if confirmed:
+            await i.edit_original_response(content=reason)
+
+    if i.guild_id != guild.id or not authorized(i):
+        return await fail("Нужна роль администратора или куратора.")
+    if name == "panel" and i.channel_id != panel:
+        return await fail("Используй команду в канале проходок.")
+    if not i.channel or not i.app_permissions.send_messages:
+        return await fail("Дай боту право отправлять сообщения в этом канале.")
+    if name == "tickets":
+        _, error = await ticket_category(i.guild)
+        if error:
+            return await fail(error)
+    try:
+        message = await i.channel.send(embed=embed, view=view)
+    except d.HTTPException as exc:
+        return await fail(f"Discord отклонил публикацию (код {exc.code}). Проверь права на отправку сообщений и вставку ссылок.")
+    log.info("/%s • опубликовано %s, подтверждено=%s", name, message.id, confirmed)
+    if confirmed:
+        try:
+            await i.edit_original_response(content=f"Опубликовано • {message.jump_url}")
+        except d.HTTPException as exc:
+            log.warning("/%s • ошибка личного уведомления %s", name, exc.code)
+
 @tree.command(name="panel",description="Опубликовать анкету BoxSMP",guild=guild)
 async def publish(i:d.Interaction):
-    if not authorized(i) or i.channel_id!=panel:
-        return await i.response.send_message("Нужен сотрудник в канале проходок.",ephemeral=True)
     embed = d.Embed(
         title="📦 Добро пожаловать на BoxSMP!",
         description=(
@@ -253,51 +288,21 @@ async def publish(i:d.Interaction):
         timestamp=d.utils.utcnow(),
     )
     embed.set_footer(text="BoxSMP • Система проходок")
-    await i.response.defer(ephemeral=True, thinking=True)
-    try:
-        await i.channel.send(embed=embed, view=Apply(timeout=None))
-    except d.Forbidden:
-        return await i.edit_original_response(content="Проверь права бота на просмотр канала, отправку сообщений и вставку ссылок.")
-    await dismiss_publication(i)
-
-async def dismiss_publication(i):
-    try:
-        await i.delete_original_response()
-    except d.HTTPException as exc:
-        log.warning("Не удалось убрать приватное подтверждение • %s", exc.status)
+    await post_panel(i, "panel", embed, Apply(timeout=None))
 
 @tree.command(name="tickets",description="Опубликовать панель поддержки",guild=guild)
 async def tickets(i:d.Interaction):
-    try:
-        await i.response.defer(ephemeral=True, thinking=True)
-        log.info("/tickets • подтверждено")
-        if not authorized(i):
-            return await i.edit_original_response(content="Нужна роль администратора или куратора.")
-        cat, error = await ticket_category(i.guild)
-        if error:
-            return await i.edit_original_response(content=error)
-        if not i.channel or not i.app_permissions.send_messages:
-            return await i.edit_original_response(content="Дай боту право отправлять сообщения в этом канале.")
-        try:
-            embed = d.Embed(
-                title="Поддержка BoxSMP",
-                description=(
-                    "Нажми кнопку ниже, чтобы обратиться к администрации.\n\n"
-                    "Опиши проблему, жалобу, вопрос или предложение. "
-                    "Тикет будет виден только тебе и администрации."
-                ),
-                color=0xe3aa38,
-            )
-            embed.set_footer(text="BoxSMP • Поддержка")
-            message = await i.channel.send(embed=embed, view=Tickets(timeout=None))
-        except d.Forbidden:
-            return await i.edit_original_response(content="Discord запретил публикацию. Проверь права бота на просмотр канала и отправку сообщений.")
-        log.info("/tickets • опубликовано %s",message.id)
-        await dismiss_publication(i)
-    except d.HTTPException as exc:
-        log.warning("/tickets • Discord HTTP %s, код %s, подтверждено=%s",exc.status,exc.code,i.response.is_done())
-        if exc.code not in (10062,40060,10015):
-            raise
+    embed = d.Embed(
+        title="Поддержка BoxSMP",
+        description=(
+            "Нажми кнопку ниже, чтобы обратиться к администрации.\n\n"
+            "Опиши проблему, жалобу, вопрос или предложение. "
+            "Тикет будет виден только тебе и администрации."
+        ),
+        color=0xe3aa38,
+    )
+    embed.set_footer(text="BoxSMP • Поддержка")
+    await post_panel(i, "tickets", embed, Tickets(timeout=None))
 
 @tree.command(name="status",description="Проверить свою заявку",guild=guild)
 async def status(i:d.Interaction):
