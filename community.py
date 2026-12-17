@@ -252,7 +252,23 @@ def install(bot,tree,guild,db,authorized,review,category,staff,player_role):
     @command("whitelist","Отозвать проходку из базы Python-бота")
     async def revoke(i:d.Interaction,user:d.Member,reason:ac.Range[str,1,350]):
         await start(i,"manage_guild",user)
-        changed=db.execute("UPDATE apps SET state='revoking',updated=0 WHERE uid=? AND state='accepted'",(user.id,)).rowcount
-        if not changed:
+        row=db.execute("SELECT id,nick FROM apps WHERE uid=? AND state='accepted'",(user.id,)).fetchone()
+        if not row:
             raise ValueError("Нет принятой заявки в базе этого бота.")
-        await audit(i,user.id,"whitelist",f"Отзыв поставлен в очередь • {reason}")
+        class Confirm(d.ui.View):
+            @d.ui.button(label="Отозвать проходку",style=d.ButtonStyle.danger)
+            async def confirm(self,j,button):
+                if j.user.id!=i.user.id or j.guild_id!=guild.id or not authorized(j) or not j.permissions.manage_guild:
+                    return await j.response.send_message("Недостаточно прав.",ephemeral=True)
+                try:
+                    check_target(j,j.guild.get_member(user.id) or user)
+                except ValueError as exc:
+                    return await j.response.send_message(str(exc),ephemeral=True)
+                await j.response.defer()
+                changed=db.execute("UPDATE apps SET state='revoking',updated=0 WHERE id=? AND uid=? AND state='accepted'",(row[0],user.id)).rowcount
+                self.stop()
+                if not changed:
+                    return await j.edit_original_response(content="Статус заявки уже изменился.",view=None)
+                await audit(j,user.id,"whitelist",f"Отзыв поставлен в очередь • {reason}")
+                await j.edit_original_response(view=None)
+        await i.edit_original_response(content=f"Убрать {row[1]} из вайтлиста и снять роль игрока? Заявка №{row[0]}.",view=Confirm(timeout=60))
