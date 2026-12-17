@@ -1,3 +1,4 @@
+import hashlib
 import json
 import struct
 import os, re, sqlite3, logging, secrets, asyncio
@@ -177,9 +178,15 @@ class Bot(d.Client):
         self.runner=web.AppRunner(app,access_log=None)
         await self.runner.setup()
         await web.TCPSite(self.runner,"0.0.0.0",number("PORT","8000")).start()
-        await tree.sync(guild=guild)
+        self.sync_task = asyncio.create_task(sync_commands())
         worker.start()
         presence.start()
+
+    async def on_interaction(self, interaction):
+        if interaction.type is d.InteractionType.application_command:
+            log.info("Получена /%s • сервер %s • возраст %.2f с",
+                     interaction.data.get("name"), interaction.guild_id,
+                     (d.utils.utcnow()-interaction.created_at).total_seconds())
 
     async def on_ready(self):
         self.online_label = None
@@ -187,6 +194,28 @@ class Bot(d.Client):
 
 bot=Bot(intents=d.Intents(guilds=True,guild_messages=True,members=True),allowed_mentions=d.AllowedMentions.none())
 tree=d.app_commands.CommandTree(bot)
+
+async def sync_commands():
+    await bot.wait_until_ready()
+    db.execute("CREATE TABLE IF NOT EXISTS command_sync (scope TEXT PRIMARY KEY, digest TEXT)")
+    scope = f"{bot.application_id}:{guild.id}"
+    data = [cmd.to_dict(tree) for cmd in tree.get_commands(guild=guild)]
+    digest = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+    cached = get("SELECT digest FROM command_sync WHERE scope=?", scope)
+    if cached and cached[0] == digest and os.getenv("FORCE_SYNC") != "1":
+        log.info("Команды без изменений • %s",len(data))
+        return
+    for attempt in range(3):
+        try:
+            commands = await tree.sync(guild=guild)
+            db.execute("INSERT OR REPLACE INTO command_sync VALUES(?,?)",(scope,digest))
+            log.info("Команды зарегистрированы • %s",len(commands))
+            return
+        except (d.HTTPException, OSError, asyncio.TimeoutError) as exc:
+            log.warning("Сбой регистрации команд • %s • попытка %s",type(exc).__name__,attempt+1)
+            if isinstance(exc,d.Forbidden) or attempt==2:
+                return
+            await asyncio.sleep(60*(attempt+1))
 
 @tree.command(name="panel",description="Опубликовать анкету BoxSMP",guild=guild)
 async def publish(i:d.Interaction):
@@ -196,9 +225,25 @@ async def publish(i:d.Interaction):
 
 @tree.command(name="tickets",description="Опубликовать панель поддержки",guild=guild)
 async def tickets(i:d.Interaction):
-    if not authorized(i) or not category:
-        return await i.response.send_message("Проверь права и категорию тикетов.",ephemeral=True)
-    await i.response.send_message("**BoxSMP • Поддержка**",view=Tickets(timeout=None))
+    try:
+        await i.response.defer(ephemeral=True, thinking=True)
+        log.info("/tickets • подтверждено")
+        if not authorized(i):
+            return await i.edit_original_response(content="Нужна роль администратора или куратора.")
+        if not category or not isinstance(i.guild.get_channel(category),d.CategoryChannel):
+            return await i.edit_original_response(content="Укажи ID категории Discord в TICKET_CATEGORY_ID и перезапусти бота.")
+        if not i.channel or not i.app_permissions.send_messages:
+            return await i.edit_original_response(content="Дай боту право отправлять сообщения в этом канале.")
+        try:
+            message=await i.channel.send("**BoxSMP • Поддержка**",view=Tickets(timeout=None))
+        except d.Forbidden:
+            return await i.edit_original_response(content="Discord запретил публикацию. Проверь права бота на просмотр канала и отправку сообщений.")
+        log.info("/tickets • опубликовано %s",message.id)
+        await i.edit_original_response(content=f"Панель опубликована • {message.jump_url}")
+    except d.HTTPException as exc:
+        log.warning("/tickets • Discord HTTP %s, код %s, подтверждено=%s",exc.status,exc.code,i.response.is_done())
+        if exc.code not in (10062,40060,10015):
+            raise
 
 @tree.command(name="status",description="Проверить свою заявку",guild=guild)
 async def status(i:d.Interaction):
