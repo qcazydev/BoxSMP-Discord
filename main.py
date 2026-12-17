@@ -1,3 +1,5 @@
+import json
+import struct
 import os, re, sqlite3, logging, secrets, asyncio
 from pathlib import Path
 import discord as d
@@ -177,8 +179,10 @@ class Bot(d.Client):
         await web.TCPSite(self.runner,"0.0.0.0",number("PORT","8000")).start()
         await tree.sync(guild=guild)
         worker.start()
+        presence.start()
 
     async def on_ready(self):
+        self.online_label = None
         log.info("BoxSMP подключён. ID %s",self.user.id)
 
 bot=Bot(intents=d.Intents(guilds=True,guild_messages=True,members=True),allowed_mentions=d.AllowedMentions.none())
@@ -254,6 +258,66 @@ async def worker():
             await process(a,ch)
         except Exception:
             log.exception("Ошибка обработки заявки %s",a["id"])
+
+
+MC_HOST = os.getenv("MC_HOST") or "213.171.18.167"
+MC_PORT = number("MC_PORT", "32770")
+
+def varint(value):
+    data = bytearray()
+    while value >= 128:
+        data.append((value & 127) | 128)
+        value >>= 7
+    data.append(value)
+    return bytes(data)
+
+async def read_varint(reader):
+    value = 0
+    for shift in range(0, 35, 7):
+        byte = (await reader.readexactly(1))[0]
+        value |= (byte & 127) << shift
+        if byte < 128:
+            return value
+    raise ValueError("Invalid VarInt")
+
+async def online_count():
+    reader, writer = await asyncio.open_connection(MC_HOST, MC_PORT)
+    try:
+        host = MC_HOST.encode("idna")
+        # Java Edition status handshake, followed by a status request.
+        packet = b"\x00" + varint(0xffffffff) + varint(len(host)) + host + struct.pack(">HB", MC_PORT, 1)
+        writer.write(varint(len(packet)) + packet + b"\x01\x00")
+        await writer.drain()
+        size = await read_varint(reader)
+        if size > 2097152 or await read_varint(reader) != 0:
+            raise ValueError("Invalid status packet")
+        length = await read_varint(reader)
+        if length + len(varint(length)) + 1 != size:
+            raise ValueError("Invalid status size")
+        count = json.loads(await reader.readexactly(length))["players"]["online"]
+        if type(count) is not int or count < 0:
+            raise ValueError("Invalid player count")
+        return count
+    finally:
+        writer.close()
+
+@tasks.loop(seconds=30)
+async def presence():
+    await bot.wait_until_ready()
+    try:
+        count = await asyncio.wait_for(online_count(), timeout=6)
+        label = f"BoxSMP • Онлайн: {count}"
+    except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, ValueError, KeyError, TypeError) as err:
+        label = "BoxSMP • Онлайн неизвестен"
+        if getattr(bot, "online_label", None) != label:
+            log.warning("Нет ответа Minecraft %s:%s (%s)", MC_HOST, MC_PORT, type(err).__name__)
+    if getattr(bot, "online_label", None) != label:
+        try:
+            await bot.change_presence(activity=d.Game(name=label))
+            bot.online_label = label
+        except Exception:
+            log.exception("Не удалось обновить статус Discord")
+
 
 from community import install
 install(bot,tree,guild,db,authorized,review,category,staff,role)
