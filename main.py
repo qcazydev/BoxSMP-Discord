@@ -35,8 +35,8 @@ CREATE TABLE IF NOT EXISTS apps(
  msg INTEGER, moderator INTEGER, notified INTEGER DEFAULT 0, updated INTEGER DEFAULT 0);
 DROP INDEX IF EXISTS one_user;
 DROP INDEX IF EXISTS one_nick;
-CREATE UNIQUE INDEX IF NOT EXISTS one_user ON apps(uid) WHERE state NOT IN ('rejected','revoked');
-CREATE UNIQUE INDEX IF NOT EXISTS one_nick ON apps(platform,nick) WHERE state NOT IN ('rejected','revoked');
+CREATE UNIQUE INDEX IF NOT EXISTS one_user ON apps(uid) WHERE state NOT IN ('rejected','revoked','cancelled');
+CREATE UNIQUE INDEX IF NOT EXISTS one_nick ON apps(platform,nick) WHERE state NOT IN ('rejected','revoked','cancelled');
 COMMIT;
 """)
 def get(sql,*args):
@@ -45,16 +45,64 @@ def get(sql,*args):
 def authorized(i):
     return i.guild_id == guild.id and (i.permissions.administrator or any(r.id in staff for r in i.user.roles))
 
-labels = dict(revoking="Отзыв в очереди",removed="Доступ снят",revoked="Проходка отозвана",pending="На рассмотрении", queued="Ожидает Minecraft", granted="Вайтлист подтверждён", accepted="Принята", rejected="Отклонена")
+labels = dict(cancelled="Отменена",revoking="Отзыв в очереди",removed="Доступ снят",revoked="Проходка отозвана",pending="На рассмотрении", queued="Ожидает Minecraft", granted="Вайтлист подтверждён", accepted="Одобрена", rejected="Отклонена")
+def theme(state):
+    if state=="accepted":
+        return 0x2ecc71,"🟢"
+    if state in ("rejected","revoked"):
+        return 0xe74c3c,"🔴"
+    if state=="cancelled":
+        return 0x95a5a6,"⚪"
+    return 0xe3aa38,"🟡"
+
+def styled(title,body,state):
+    e=d.Embed(title=title,description=body,color=theme(state)[0],timestamp=d.utils.utcnow())
+    return e.set_footer(text="BoxSMP • Система проходок")
+
 def card(a):
-    embed = d.Embed(title=f"Заявка №{a['id']} • {a['platform'].title()}",color=0xe3aa38,
-                    description=f"<@{a['uid']}> • `{a['nick']}`")
-    for title,key in [("О себе","about"),("Почему BoxSMP","why")]:
-        embed.add_field(name=title,value=d.utils.escape_markdown(a[key]),inline=False)
-    embed.add_field(name="Статус",value=labels[a["state"]])
+    state=a["state"]
+    body=(f"**Заявка №{a['id']}**\n<@{a['uid']}>\nDiscord ID: {a['uid']}\n"
+          f"Платформа: {a['platform'].title()}\nНик: `{a['nick']}`\n\n"
+          f"**О себе**\n{d.utils.escape_markdown(a['about'])}\n\n"
+          f"**Почему BoxSMP?**\n{d.utils.escape_markdown(a['why'])}")
+    e=styled("📋 Заявка на BoxSMP",body,state)
+    e.add_field(name="Статус",value=f"{theme(state)[1]} {labels[state]}",inline=False)
     if a["moderator"]:
-        embed.add_field(name="Решение",value=f"<@{a['moderator']}>")
-    return embed
+        e.add_field(name="Проверяющий",value=f"<@{a['moderator']}>",inline=False)
+    return e
+
+def notice(a):
+    state=a["state"]
+    title=f"Заявка №{a['id']} • {labels[state]}"
+    body=f"{a['platform'].title()} Edition • **{a['nick']}**"
+    if state=="accepted":
+        title="Добро пожаловать на BoxSMP!"
+        body=f"Твоя заявка на BoxSMP одобрена! Заходи в {a['platform'].title()} под ником **{a['nick']}**.\n\n"
+        if a["platform"]=="java":
+            body+="**Адрес сервера**  boxsmp.mc-join.me"
+        else:
+            body+="**Адрес сервера**  "+os.getenv("BEDROCK_HOST","213.171.18.167")+"\n**Порт**  "+os.getenv("BEDROCK_PORT","19239")
+        body+="\n**Сайт:** https://boxsmp.ru/\n\nПриятной игры!"
+    elif state=="rejected":
+        body+="\n\nТы можешь заполнить анкету заново."
+    else:
+        body+="\n\nПроходка отозвана. Если возникли вопросы, создай тикет в канале помощи."
+    return styled(title,body,state)
+
+class CancelApplication(d.ui.View):
+    def __init__(self,row):
+        super().__init__(timeout=90)
+        self.owner,self.number=row["uid"],row["id"]
+
+    @d.ui.button(label="Отменить заявку",style=d.ButtonStyle.danger)
+    async def cancel(self,i,button):
+        if i.guild_id!=guild.id or i.user.id!=self.owner:
+            return await i.response.send_message("Это чужая заявка.",ephemeral=True)
+        changed=db.execute("UPDATE apps SET state='cancelled',updated=0 WHERE id=? AND uid=? AND state='pending'",
+                           (self.number,self.owner)).rowcount
+        text=f"Заявка №{self.number} отменена. Можно подать новую." if changed else "Статус уже изменился. Проверь /status."
+        await i.response.edit_message(content=text,view=None)
+        self.stop()
 
 class Form(d.ui.Modal,title="Заявка на BoxSMP"):
     about=d.ui.TextInput(label="Расскажи о себе",style=d.TextStyle.paragraph,max_length=600)
@@ -81,7 +129,7 @@ class Form(d.ui.Modal,title="Заявка на BoxSMP"):
                          (i.user.id,nick,self.platform,self.about.value,self.why.value)).lastrowid
         except sqlite3.IntegrityError:
             return await i.edit_original_response(content="Этот ник или аккаунт уже зарегистрирован. Проверь /status.")
-        await i.edit_original_response(content=f"Заявка №{n} сохранена. Статус можно посмотреть через /status.")
+        await i.edit_original_response(content=f"Заявка №{n} сохранена. Проверить или отменить её можно через /status.")
 
 class Platforms(d.ui.View):
     @d.ui.select(custom_id="box:platform",placeholder="Выбери редакцию",options=[
@@ -317,7 +365,8 @@ async def tickets(i:d.Interaction):
 @tree.command(name="status",description="Проверить свою заявку",guild=guild)
 async def status(i:d.Interaction):
     row=get("SELECT * FROM apps WHERE uid=? ORDER BY id DESC LIMIT 1",i.user.id)
-    await i.response.send_message(f"№{row['id']} • {labels[row['state']]}" if row else "Заявок нет.",ephemeral=True)
+    view=CancelApplication(row) if row and row["state"]=="pending" else None
+    await i.response.send_message(f"№{row['id']} • {labels[row['state']]}" if row else "Заявок нет.",ephemeral=True,view=view)
 
 async def process(a,ch):
     n=a["id"]
@@ -344,7 +393,7 @@ async def process(a,ch):
     if a["state"] in ("accepted","rejected","revoked") and not a["notified"]:
         try:
             user=await bot.fetch_user(a["uid"])
-            await user.send(f"BoxSMP • Заявка №{n} — {labels[a['state']]}. Подробности на https://boxsmp.ru")
+            await user.send(embed=notice(a))
         except d.Forbidden:
             log.info("ЛС закрыты, заявка %s",n)
         db.execute("UPDATE apps SET notified=1 WHERE id=?",(n,))
