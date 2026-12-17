@@ -253,7 +253,18 @@ async def publish(i:d.Interaction):
         timestamp=d.utils.utcnow(),
     )
     embed.set_footer(text="BoxSMP • Система проходок")
-    await i.response.send_message(embed=embed, view=Apply(timeout=None))
+    await i.response.defer(ephemeral=True, thinking=True)
+    try:
+        await i.channel.send(embed=embed, view=Apply(timeout=None))
+    except d.Forbidden:
+        return await i.edit_original_response(content="Проверь права бота на просмотр канала, отправку сообщений и вставку ссылок.")
+    await dismiss_publication(i)
+
+async def dismiss_publication(i):
+    try:
+        await i.delete_original_response()
+    except d.HTTPException as exc:
+        log.warning("Не удалось убрать приватное подтверждение • %s", exc.status)
 
 @tree.command(name="tickets",description="Опубликовать панель поддержки",guild=guild)
 async def tickets(i:d.Interaction):
@@ -282,7 +293,7 @@ async def tickets(i:d.Interaction):
         except d.Forbidden:
             return await i.edit_original_response(content="Discord запретил публикацию. Проверь права бота на просмотр канала и отправку сообщений.")
         log.info("/tickets • опубликовано %s",message.id)
-        await i.edit_original_response(content=f"Панель опубликована • {message.jump_url}")
+        await dismiss_publication(i)
     except d.HTTPException as exc:
         log.warning("/tickets • Discord HTTP %s, код %s, подтверждено=%s",exc.status,exc.code,i.response.is_done())
         if exc.code not in (10062,40060,10015):
