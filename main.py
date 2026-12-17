@@ -1,0 +1,262 @@
+import os, re, sqlite3, logging, secrets, asyncio
+from pathlib import Path
+import discord as d
+from discord.ext import tasks
+from aiohttp import web
+from dotenv import load_dotenv
+
+load_dotenv()
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("BoxSMP")
+def number(key, default=""):
+    return int(os.getenv(key, default) or default)
+
+guild = d.Object(number("GUILD_ID"))
+panel = number("PANEL_CHANNEL_ID")
+review = number("APPLICATIONS_CHANNEL_ID")
+staff = {number("ADMIN_ROLE_ID"), number("CURATOR_ROLE_ID","0")} - {0, guild.id}
+role = number("PLAYER_ROLE_ID")
+category = number("TICKET_CATEGORY_ID","0")
+secret = os.environ["BRIDGE_KEY"]
+if not re.fullmatch(r"[a-zA-Z0-9_-]{32,128}", secret):
+    raise ValueError("BRIDGE_KEY должен содержать 32–128 букв, цифр, _ или -")
+path = Path(os.getenv("DB_PATH","data/box.sqlite"))
+path.parent.mkdir(parents=True, exist_ok=True)
+db = sqlite3.connect(path, isolation_level=None)
+db.row_factory = sqlite3.Row
+db.executescript("""
+BEGIN IMMEDIATE;
+CREATE TABLE IF NOT EXISTS apps(
+ id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER, nick TEXT COLLATE NOCASE,
+ platform TEXT, about TEXT, why TEXT, state TEXT DEFAULT 'pending',
+ msg INTEGER, moderator INTEGER, notified INTEGER DEFAULT 0, updated INTEGER DEFAULT 0);
+DROP INDEX IF EXISTS one_user;
+DROP INDEX IF EXISTS one_nick;
+CREATE UNIQUE INDEX IF NOT EXISTS one_user ON apps(uid) WHERE state NOT IN ('rejected','revoked');
+CREATE UNIQUE INDEX IF NOT EXISTS one_nick ON apps(platform,nick) WHERE state NOT IN ('rejected','revoked');
+COMMIT;
+""")
+def get(sql,*args):
+    return db.execute(sql,args).fetchone()
+
+def authorized(i):
+    return i.guild_id == guild.id and (i.permissions.administrator or any(r.id in staff for r in i.user.roles))
+
+labels = dict(revoking="Отзыв в очереди",removed="Доступ снят",revoked="Проходка отозвана",pending="На рассмотрении", queued="Ожидает Minecraft", granted="Вайтлист подтверждён", accepted="Принята", rejected="Отклонена")
+def card(a):
+    embed = d.Embed(title=f"Заявка №{a['id']} • {a['platform'].title()}",color=0xe3aa38,
+                    description=f"<@{a['uid']}> • `{a['nick']}`")
+    for title,key in [("О себе","about"),("Почему BoxSMP","why")]:
+        embed.add_field(name=title,value=d.utils.escape_markdown(a[key]),inline=False)
+    embed.add_field(name="Статус",value=labels[a["state"]])
+    if a["moderator"]:
+        embed.add_field(name="Решение",value=f"<@{a['moderator']}>")
+    return embed
+
+class Form(d.ui.Modal,title="Заявка на BoxSMP"):
+    about=d.ui.TextInput(label="Расскажи о себе",style=d.TextStyle.paragraph,max_length=600)
+    why=d.ui.TextInput(label="Почему хочешь играть на BoxSMP?",style=d.TextStyle.paragraph,max_length=600)
+
+    def __init__(self,platform):
+        super().__init__(timeout=600)
+        self.platform=platform
+        self.nick=d.ui.TextInput(label="Ник Java" if platform=="java" else "Xbox Gamertag без префикса",min_length=3,max_length=16,row=0)
+        self.about.row=1
+        self.why.row=2
+        self.add_item(self.nick)
+
+    async def on_submit(self,i):
+        await i.response.defer(ephemeral=True,thinking=True)
+        if i.guild_id!=guild.id or i.channel_id!=panel:
+            return await i.edit_original_response(content="Открой анкету в канале заявок.")
+        nick=self.nick.value.strip()
+        pattern=r"[a-zA-Z0-9_]{3,16}" if self.platform=="java" else r"[a-zA-Z0-9 _.-]{3,16}"
+        if not re.fullmatch(pattern,nick) or not self.about.value.strip() or not self.why.value.strip():
+            return await i.edit_original_response(content="Проверь ник и заполни оба поля анкеты.")
+        try:
+            n=db.execute("INSERT INTO apps(uid,nick,platform,about,why) VALUES(?,?,?,?,?)",
+                         (i.user.id,nick,self.platform,self.about.value,self.why.value)).lastrowid
+        except sqlite3.IntegrityError:
+            return await i.edit_original_response(content="Этот ник или аккаунт уже зарегистрирован. Проверь /status.")
+        await i.edit_original_response(content=f"Заявка №{n} сохранена. Статус можно посмотреть через /status.")
+
+class Platforms(d.ui.View):
+    @d.ui.select(custom_id="box:platform",placeholder="Выбери редакцию",options=[
+        d.SelectOption(label="Java Edition",value="java"),d.SelectOption(label="Bedrock Edition",value="bedrock")])
+    async def choose(self,i,select):
+        if i.guild_id==guild.id and i.channel_id==panel:
+            await i.response.send_modal(Form(select.values[0]))
+
+class Apply(d.ui.View):
+    @d.ui.button(label="Подать заявку",style=d.ButtonStyle.primary,custom_id="box:apply")
+    async def apply(self,i,b):
+        if i.guild_id==guild.id and i.channel_id==panel:
+            await i.response.send_message("Выбери редакцию Minecraft",ephemeral=True,view=Platforms(timeout=300))
+
+class Decide(d.ui.View):
+    async def decide(self,i,state):
+        await i.response.defer(ephemeral=True,thinking=True)
+        if not authorized(i) or i.channel_id!=review:
+            return await i.edit_original_response(content="Недостаточно прав.")
+        changed=db.execute("UPDATE apps SET state=?,moderator=?,updated=0 WHERE msg=? AND state='pending'",
+                           (state,i.user.id,i.message.id)).rowcount
+        await i.edit_original_response(content=labels[state] if changed else "Решение уже принято или карточка устарела.")
+
+    @d.ui.button(label="Принять",style=d.ButtonStyle.success,custom_id="box2:yes")
+    async def yes(self,i,b):
+        await self.decide(i,"queued")
+
+    @d.ui.button(label="Отклонить",style=d.ButtonStyle.danger,custom_id="box2:no")
+    async def no(self,i,b):
+        await self.decide(i,"rejected")
+
+ticket_lock=asyncio.Lock()
+class Tickets(d.ui.View):
+    @d.ui.button(label="Создать тикет",custom_id="box2:open",style=d.ButtonStyle.primary)
+    async def create(self,i,b):
+        await i.response.defer(ephemeral=True,thinking=True)
+        if i.guild_id!=guild.id or not category:
+            return await i.edit_original_response(content="Тикеты выключены.")
+        async with ticket_lock:
+            cat=i.guild.get_channel(category)
+            if not isinstance(cat,d.CategoryChannel):
+                return await i.edit_original_response(content="Проверь категорию тикетов.")
+            tag=f"box-ticket:{i.user.id}"
+            ch=next((c for c in cat.text_channels if c.topic==tag),None)
+            if not ch:
+                access=d.PermissionOverwrite(view_channel=True,send_messages=True,read_message_history=True)
+                perms={i.guild.default_role:d.PermissionOverwrite(view_channel=False),i.user:access,i.guild.me:access}
+                for rid in staff:
+                    r=i.guild.get_role(rid)
+                    if r and not r.is_default():
+                        perms[r]=access
+                ch=await cat.create_text_channel(f"ticket-{i.user.id}",topic=tag,overwrites=perms)
+                await ch.send("Опиши проблему и укажи ник, платформу и версию игры.",view=Close(timeout=None))
+            await i.edit_original_response(content=ch.mention)
+
+class Close(d.ui.View):
+    @d.ui.button(label="Закрыть тикет",custom_id="box2:close",style=d.ButtonStyle.danger)
+    async def close(self,i,b):
+        if not authorized(i) or i.channel.category_id!=category or not (i.channel.topic or "").startswith("box-ticket:"):
+            return await i.response.send_message("Закрыть тикет может сотрудник.",ephemeral=True)
+        await i.response.defer()
+        uid=int(i.channel.topic.split(":")[1])
+        owner=next((m for m in i.channel.overwrites if m.id==uid),None)
+        if isinstance(owner,d.Member):
+            await i.channel.set_permissions(owner,view_channel=False)
+        await i.channel.edit(topic=f"closed:{uid}",name=f"closed-{uid}")
+        await i.message.edit(content="Тикет закрыт.",view=None)
+
+async def bridge(req):
+    if not secrets.compare_digest(req.headers.get("Authorization","").encode(),("Bearer "+secret).encode()):
+        raise web.HTTPUnauthorized()
+    if req.path=="/revoke":
+        rows=db.execute("SELECT id,platform,nick FROM apps WHERE state='revoking' ORDER BY id")
+        return web.Response(text="\n".join(f"{r[0]}\t{r[1]}\t{r[2]}" for r in rows),headers={"Cache-Control":"no-store"})
+    if req.path.startswith("/removed/"):
+        db.execute("UPDATE apps SET state='removed',updated=0 WHERE id=? AND state='revoking'",(int(req.match_info["id"]),))
+        return web.Response(text="OK")
+    if req.method=="POST":
+        n=int(req.match_info["id"])
+        db.execute("UPDATE apps SET state='granted',updated=0 WHERE id=? AND state='queued'",(n,))
+        return web.Response(text="OK")
+    rows=db.execute("SELECT id,platform,nick FROM apps WHERE state='queued' ORDER BY id")
+    return web.Response(text="\n".join(f"{r[0]}\t{r[1]}\t{r[2]}" for r in rows),headers={"Cache-Control":"no-store"})
+
+class Bot(d.Client):
+    async def setup_hook(self):
+        for view in (Apply,Decide,Tickets,Close):
+            self.add_view(view(timeout=None))
+        app=web.Application()
+        app.router.add_get("/queue",bridge,allow_head=False)
+        app.router.add_post(r"/done/{id:\d+}",bridge)
+        app.router.add_get("/revoke",bridge,allow_head=False)
+        app.router.add_post(r"/removed/{id:\d+}",bridge)
+        self.runner=web.AppRunner(app,access_log=None)
+        await self.runner.setup()
+        await web.TCPSite(self.runner,"0.0.0.0",number("PORT","8000")).start()
+        await tree.sync(guild=guild)
+        worker.start()
+
+    async def on_ready(self):
+        log.info("BoxSMP подключён. ID %s",self.user.id)
+
+bot=Bot(intents=d.Intents(guilds=True,guild_messages=True,members=True),allowed_mentions=d.AllowedMentions.none())
+tree=d.app_commands.CommandTree(bot)
+
+@tree.command(name="panel",description="Опубликовать анкету BoxSMP",guild=guild)
+async def publish(i:d.Interaction):
+    if not authorized(i) or i.channel_id!=panel:
+        return await i.response.send_message("Нужен сотрудник в канале проходок.",ephemeral=True)
+    await i.response.send_message(embed=d.Embed(title="BoxSMP • Бесплатная проходка",description="Выбери Java или Bedrock и заполни анкету. Не указывай личные данные.",color=0xe3aa38),view=Apply(timeout=None))
+
+@tree.command(name="tickets",description="Опубликовать панель поддержки",guild=guild)
+async def tickets(i:d.Interaction):
+    if not authorized(i) or not category:
+        return await i.response.send_message("Проверь права и категорию тикетов.",ephemeral=True)
+    await i.response.send_message("**BoxSMP • Поддержка**",view=Tickets(timeout=None))
+
+@tree.command(name="status",description="Проверить свою заявку",guild=guild)
+async def status(i:d.Interaction):
+    row=get("SELECT * FROM apps WHERE uid=? ORDER BY id DESC LIMIT 1",i.user.id)
+    await i.response.send_message(f"№{row['id']} • {labels[row['state']]}" if row else "Заявок нет.",ephemeral=True)
+
+async def process(a,ch):
+    n=a["id"]
+    if a["state"]=="removed":
+        try:
+            member=await ch.guild.fetch_member(a["uid"])
+        except d.NotFound:
+            member=None
+        r=ch.guild.get_role(role)
+        if member and r and r in member.roles:
+            await member.remove_roles(r,reason=f"BoxSMP #{n}")
+        db.execute("UPDATE apps SET state='revoked',updated=0,notified=0 WHERE id=?",(n,))
+        a=get("SELECT * FROM apps WHERE id=?",n)
+    if a["state"]=="granted":
+        member=await ch.guild.fetch_member(a["uid"])
+        r=ch.guild.get_role(role)
+        if not r or r.is_default() or r.permissions.administrator:
+            raise ValueError("Проверь PLAYER_ROLE_ID")
+        if r not in member.roles:
+            await member.add_roles(r,reason=f"BoxSMP #{n}")
+        db.execute("UPDATE apps SET state='accepted',updated=0 WHERE id=?",(n,))
+        a=get("SELECT * FROM apps WHERE id=?",n)
+    if a["state"] in ("accepted","rejected","revoked") and not a["notified"]:
+        try:
+            user=await bot.fetch_user(a["uid"])
+            await user.send(f"BoxSMP • Заявка №{n} — {labels[a['state']]}. Подробности на https://boxsmp.ru")
+        except d.Forbidden:
+            log.info("ЛС закрыты, заявка %s",n)
+        db.execute("UPDATE apps SET notified=1 WHERE id=?",(n,))
+    if not a["updated"]:
+        view=Decide(timeout=None) if a["state"]=="pending" else None
+        if a["msg"]:
+            try:
+                await ch.get_partial_message(a["msg"]).edit(embed=card(a),view=view)
+            except d.NotFound:
+                db.execute("UPDATE apps SET msg=NULL WHERE id=?",(n,))
+                return
+        else:
+            msg=await ch.send(embed=card(a),view=view)
+            db.execute("UPDATE apps SET msg=? WHERE id=?",(msg.id,n))
+        db.execute("UPDATE apps SET updated=1 WHERE id=? AND state=?",(n,a["state"]))
+
+@tasks.loop(seconds=8)
+async def worker():
+    await bot.wait_until_ready()
+    ch=bot.get_channel(review)
+    if not ch or ch.guild.id!=guild.id:
+        log.warning("Проверь APPLICATIONS_CHANNEL_ID")
+        return
+    for a in db.execute("SELECT * FROM apps WHERE updated=0 OR state='granted'").fetchall():
+        try:
+            await process(a,ch)
+        except Exception:
+            log.exception("Ошибка обработки заявки %s",a["id"])
+
+from community import install
+install(bot,tree,guild,db,authorized,review,category,staff,role)
+
+if __name__=="__main__":
+    bot.run(os.environ["DISCORD_TOKEN"],log_handler=None)
