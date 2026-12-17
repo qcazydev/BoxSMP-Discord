@@ -114,16 +114,34 @@ class Decide(d.ui.View):
         await self.decide(i,"rejected")
 
 ticket_lock=asyncio.Lock()
+async def ticket_category(server):
+    if not category:
+        return None, "BotHost не передал TICKET_CATEGORY_ID или значение равно 0. Сохрани переменную и перезапусти бота."
+    cat = server.get_channel(category)
+    if cat is None:
+        try:
+            cat = await server.fetch_channel(category)
+        except d.Forbidden:
+            return None, f"Нет доступа к категории {category}. Проверь право бота видеть её."
+        except (d.NotFound, d.InvalidData):
+            return None, f"Категория {category} не найдена на этом сервере. Скопируй ID категории заново."
+        except d.HTTPException as exc:
+            return None, f"Discord не дал проверить категорию {category} (HTTP {exc.status}). Повтори позже."
+    if not isinstance(cat, d.CategoryChannel):
+        return None, f"ID {category} относится к <#{category}>. Скопируй ID заголовка категории, куда создавать тикеты."
+    return cat, None
+
 class Tickets(d.ui.View):
     @d.ui.button(label="Создать тикет",custom_id="box2:open",style=d.ButtonStyle.primary)
     async def create(self,i,b):
         await i.response.defer(ephemeral=True,thinking=True)
-        if i.guild_id!=guild.id or not category:
+        if i.guild_id!=guild.id:
             return await i.edit_original_response(content="Тикеты выключены.")
         async with ticket_lock:
-            cat=i.guild.get_channel(category)
-            if not isinstance(cat,d.CategoryChannel):
-                return await i.edit_original_response(content="Проверь категорию тикетов.")
+            cat, error = await ticket_category(i.guild)
+            if error:
+                log.warning("Тикеты • %s", error)
+                return await i.edit_original_response(content="Не удалось открыть тикет. Сообщи администрации.")
             tag=f"box-ticket:{i.user.id}"
             ch=next((c for c in cat.text_channels if c.topic==tag),None)
             if not ch:
@@ -244,8 +262,9 @@ async def tickets(i:d.Interaction):
         log.info("/tickets • подтверждено")
         if not authorized(i):
             return await i.edit_original_response(content="Нужна роль администратора или куратора.")
-        if not category or not isinstance(i.guild.get_channel(category),d.CategoryChannel):
-            return await i.edit_original_response(content="Укажи ID категории Discord в TICKET_CATEGORY_ID и перезапусти бота.")
+        cat, error = await ticket_category(i.guild)
+        if error:
+            return await i.edit_original_response(content=error)
         if not i.channel or not i.app_permissions.send_messages:
             return await i.edit_original_response(content="Дай боту право отправлять сообщения в этом канале.")
         try:
