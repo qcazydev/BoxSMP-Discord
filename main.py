@@ -168,8 +168,12 @@ class Close(d.ui.View):
         await i.channel.edit(topic=f"closed:{uid}",name=f"closed-{uid}")
         await i.message.edit(content="Тикет закрыт.",view=None)
 
+last_poll = None
+
 async def bridge(req):
+    global last_poll
     if not secrets.compare_digest(req.headers.get("Authorization","").encode(),("Bearer "+secret).encode()):
+        log.warning("BoxBridge • HTTP 401 • проверь key и BRIDGE_KEY")
         raise web.HTTPUnauthorized()
     if req.path=="/revoke":
         rows=db.execute("SELECT id,platform,nick FROM apps WHERE state='revoking' ORDER BY id")
@@ -179,9 +183,14 @@ async def bridge(req):
         return web.Response(text="OK")
     if req.method=="POST":
         n=int(req.match_info["id"])
-        db.execute("UPDATE apps SET state='granted',updated=0 WHERE id=? AND state='queued'",(n,))
+        result = db.execute("UPDATE apps SET state='granted',updated=0 WHERE id=? AND state='queued'",(n,))
+        log.info("BoxBridge • POST /done/%s • обновлено записей %s",n,result.rowcount)
         return web.Response(text="OK")
-    rows=db.execute("SELECT id,platform,nick FROM apps WHERE state='queued' ORDER BY id")
+    rows=list(db.execute("SELECT id,platform,nick FROM apps WHERE state='queued' ORDER BY id"))
+    now = asyncio.get_running_loop().time()
+    if rows or last_poll is None or now-last_poll >= 300:
+        log.info("BoxBridge • GET /queue • связь есть, заявок %s",len(rows))
+        last_poll = now
     return web.Response(text="\n".join(f"{r[0]}\t{r[1]}\t{r[2]}" for r in rows),headers={"Cache-Control":"no-store"})
 
 class Bot(d.Client):
@@ -196,6 +205,7 @@ class Bot(d.Client):
         self.runner=web.AppRunner(app,access_log=None)
         await self.runner.setup()
         await web.TCPSite(self.runner,"0.0.0.0",number("PORT","8000")).start()
+        log.info("BoxBridge • жду GET /queue от плагина")
         self.sync_task = asyncio.create_task(sync_commands())
         worker.start()
         presence.start()
@@ -322,6 +332,7 @@ async def process(a,ch):
         db.execute("UPDATE apps SET state='revoked',updated=0,notified=0 WHERE id=?",(n,))
         a=get("SELECT * FROM apps WHERE id=?",n)
     if a["state"]=="granted":
+        log.info("BoxBridge • заявка %s • Minecraft подтвердил, проверяю роль Discord",n)
         member=await ch.guild.fetch_member(a["uid"])
         r=ch.guild.get_role(role)
         if not r or r.is_default() or r.permissions.administrator:
