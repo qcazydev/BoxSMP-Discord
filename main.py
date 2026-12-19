@@ -381,21 +381,47 @@ class Close(d.ui.View):
                 log.info("Не удалось запросить оценку тикета %s",i.channel_id)
 
 last_poll = None
+bridge_seen = {}
+bridge_ack = None
+
+def bridge_summary():
+    now = asyncio.get_running_loop().time()
+    def age(when):
+        return f"{int(now-when)} с назад" if when is not None else "нет с запуска бота"
+    lines = ["", "**BoxBridge • связь с Minecraft**",
+             "Запрос выдачи • "+age(bridge_seen.get("/queue")),
+             "Запрос отзыва • "+age(bridge_seen.get("/revoke"))]
+    if bridge_ack:
+        n, action, when = bridge_ack
+        lines.append(f"Подтверждение • №{n}, {action}, {age(when)}")
+    rows = db.execute("SELECT id,state FROM apps WHERE state IN ('queued','revoking','granted','removed') ORDER BY id LIMIT 10")
+    for n, state in rows:
+        stage = {"queued":"ждём выдачу в Minecraft", "revoking":"ждём отзыв в Minecraft",
+                 "granted":"Minecraft подтвердил, проверяется роль Discord",
+                 "removed":"Minecraft подтвердил отзыв, снимается роль Discord"}[state]
+        lines.append(f"№{n} • {stage}")
+    return lines
 
 async def bridge(req):
-    global last_poll
+    global last_poll, bridge_ack
     if not secrets.compare_digest(req.headers.get("Authorization","").encode(),("Bearer "+secret).encode()):
         log.warning("BoxBridge • HTTP 401 • проверь key и BRIDGE_KEY")
         raise web.HTTPUnauthorized()
+    if req.path in ("/queue","/revoke"):
+        bridge_seen[req.path] = asyncio.get_running_loop().time()
     if req.path=="/revoke":
         rows=db.execute("SELECT id,platform,nick FROM apps WHERE state='revoking' ORDER BY id")
         return web.Response(text="\n".join(f"{r[0]}\t{r[1]}\t{r[2]}" for r in rows),headers={"Cache-Control":"no-store"})
     if req.path.startswith("/removed/"):
-        db.execute("UPDATE apps SET state='removed',updated=0 WHERE id=? AND state='revoking'",(int(req.match_info["id"]),))
+        result = db.execute("UPDATE apps SET state='removed',updated=0 WHERE id=? AND state='revoking'",(int(req.match_info["id"]),))
+        if result.rowcount:
+            bridge_ack = (int(req.match_info["id"]), "отзыв", asyncio.get_running_loop().time())
         return web.Response(text="OK")
     if req.method=="POST":
         n=int(req.match_info["id"])
         result = db.execute("UPDATE apps SET state='granted',updated=0 WHERE id=? AND state='queued'",(n,))
+        if result.rowcount:
+            bridge_ack = (n, "выдача", asyncio.get_running_loop().time())
         log.info("BoxBridge • POST /done/%s • обновлено записей %s",n,result.rowcount)
         return web.Response(text="OK")
     rows=list(db.execute("SELECT id,platform,nick FROM apps WHERE state='queued' ORDER BY id"))
@@ -660,6 +686,7 @@ async def appstats(i:d.Interaction):
         return await i.response.send_message("Только для сотрудников.",ephemeral=True)
     counts=dict(db.execute("SELECT state,count(*) FROM apps GROUP BY state"))
     lines=[f"{label} • {counts.get(key,0)}" for key,label in labels.items() if counts.get(key) or key in ("accepted","rejected","pending")]
+    lines.extend(bridge_summary())
     await i.response.send_message("**Заявок всего • "+str(sum(counts.values()))+"**\n"+"\n".join(lines),ephemeral=True)
 
 from community import LOG_ID
@@ -735,3 +762,4 @@ async def on_raw_message_edit(event):
 
 if __name__=="__main__":
     bot.run(os.environ["DISCORD_TOKEN"],log_handler=None)
+
